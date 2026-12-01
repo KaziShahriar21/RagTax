@@ -1,0 +1,38 @@
+# Python
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Node
+node_modules/
+frontend/build/
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Large/generated RAG files (adjust to your folder names)
+*.faiss
+*.pkl
+chroma_db/
+vector_store/
+models/
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+
+.git_old/
+
+# Data that's too large or private for GitHub
+data/chroma_db/
+data/pdfs*/
+data/*.db
+*.sqlite3
+
+data/ragtax.db
