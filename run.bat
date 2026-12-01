@@ -4,7 +4,7 @@ cd /d "%~dp0"
 title RagTax
 
 REM Data bundle (vector DB + trained models), downloaded on first run.
-set DATA_URL=https://github.com/BinarySher/RagTax/releases/download/v1.0/data.zip
+set DATA_URL=https://github.com/KaziShahriar21/RagTax/releases/download/v1.0/data.zip
 
 REM Python 3.11 is required: several pinned packages (chroma-hnswlib 0.7.3,
 REM numpy 1.26.4, pandas 2.2.2, scikit-learn 1.4.2, pydantic-core 2.18.1)
