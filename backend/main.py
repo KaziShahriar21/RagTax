@@ -19,10 +19,12 @@ Endpoints:
 import os
 import sys
 import time
+import logging
 import uvicorn
 from contextlib              import asynccontextmanager
 from fastapi                 import (FastAPI, HTTPException,
                                      UploadFile, File, Header)
+from starlette.concurrency   import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic                import BaseModel, Field, field_validator
 from dotenv                  import load_dotenv
@@ -31,6 +33,12 @@ import fitz
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 load_dotenv()
+
+logger = logging.getLogger("ragtax.api")
+
+MAX_CASE_CHARS = 10_000            # same limit as PredictRequest
+MAX_PDF_BYTES  = 10 * 1024 * 1024  # 10 MB
+MAX_PDF_PAGES  = 50
 
 
 @asynccontextmanager
@@ -81,11 +89,15 @@ app = FastAPI(
     lifespan    = lifespan
 )
 
+# Only add FRONTEND_URL when it is set; never fall back to "*", which
+# together with allow_credentials=True would accept any origin.
+_origins = ["http://localhost:3000", "http://localhost:5173"]
+if os.getenv("FRONTEND_URL"):
+    _origins.append(os.getenv("FRONTEND_URL"))
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins     = ["http://localhost:3000",
-                         "http://localhost:5173",
-                         os.getenv("FRONTEND_URL", "*")],
+    allow_origins     = _origins,
     allow_credentials = True,
     allow_methods     = ["*"],
     allow_headers     = ["*"],
@@ -99,7 +111,7 @@ def get_user_from_session(
     """Extract user from Authorization header."""
     if not authorization:
         return None
-    token = authorization.replace("Bearer ", "").strip()
+    token = authorization.removeprefix("Bearer ").strip()
     from auth import get_current_user
     return get_current_user(token)
 
@@ -170,9 +182,12 @@ class PredictResponse(BaseModel):
 
 
 # ── Auth Endpoints ─────────────────────────────────────────────────────────────
+# These are plain `def` (not `async def`): they do blocking work (bcrypt,
+# SQLite, model inference), and FastAPI runs `def` endpoints in a thread
+# pool so one slow request does not freeze the whole server.
 
 @app.post("/auth/register")
-async def register(request: RegisterRequest):
+def register(request: RegisterRequest):
     from auth import register_user
     result = register_user(
         request.username,
@@ -186,7 +201,7 @@ async def register(request: RegisterRequest):
 
 
 @app.post("/auth/login")
-async def login(request: LoginRequest):
+def login(request: LoginRequest):
     from auth import login_user
     result = login_user(request.username, request.password)
     if "error" in result:
@@ -196,15 +211,15 @@ async def login(request: LoginRequest):
 
 
 @app.post("/auth/logout")
-async def logout(
+def logout(
         authorization: Optional[str] = Header(None)):
     from auth import logout_user
-    token = (authorization or "").replace("Bearer ", "")
+    token = (authorization or "").removeprefix("Bearer ").strip()
     return logout_user(token)
 
 
 @app.get("/auth/me")
-async def get_me(
+def get_me(
         authorization: Optional[str] = Header(None)):
     user = get_user_from_session(authorization)
     if not user:
@@ -223,7 +238,7 @@ async def health_check():
     return {"status": "healthy", "version": "3.0.0"}
 
 
-# ── Prediction helper ──────────────────────────────────────────────────────────
+# ── Prediction helpers ─────────────────────────────────────────────────────────
 
 def run_full_prediction(case_text: str,
                         user_id: Optional[int] = None) -> dict:
@@ -280,33 +295,12 @@ def run_full_prediction(case_text: str,
     return result
 
 
-# ── Prediction Endpoints ───────────────────────────────────────────────────────
-
-@app.post("/predict", response_model=PredictResponse)
-async def predict(
-        request      : PredictRequest,
-        authorization: Optional[str] = Header(None)):
-    start_time = time.perf_counter()
-
-    user    = get_user_from_session(authorization)
-    user_id = user["user_id"] if user else None
-
-    try:
-        result = run_full_prediction(
-            request.case_description, user_id)
-    except FileNotFoundError as e:
-        raise HTTPException(status_code=503, detail=str(e))
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(
-            status_code=500,
-            detail=f"Prediction failed: {str(e)}"
-        )
-
+def build_response(result: dict, start_time: float) -> PredictResponse:
+    """Turn the dict from run_full_prediction into a PredictResponse."""
     elapsed_ms = round(
         (time.perf_counter() - start_time) * 1000, 2)
 
+    stats   = result["summary_stats"]
     emotion = result["emotion"]
     session = result["session_analysis"]
 
@@ -321,11 +315,10 @@ async def predict(
         processing_time_ms = elapsed_ms,
         summary            = result["summary"],
         summary_stats      = SummaryStats(
-            original_words = result["summary_stats"]["original_words"],
-            summary_words  = result["summary_stats"]["summary_words"],
-            compression    = result["summary_stats"]["compression"],
-            model_used     = result["summary_stats"].get(
-                "model_used", "BERT")
+            original_words = stats["original_words"],
+            summary_words  = stats["summary_words"],
+            compression    = stats["compression"],
+            model_used     = stats.get("model_used", "BERT")
         ),
         emotion = EmotionResult(
             emotion           = emotion["emotion"],
@@ -344,6 +337,65 @@ async def predict(
             session_stats       = session.get("session_stats", {})
         )
     )
+
+
+def predict_and_respond(case_text: str,
+                        authorization: Optional[str],
+                        start_time: float) -> PredictResponse:
+    """Shared body of /predict and /predict-pdf (blocking; call from a thread)."""
+    user    = get_user_from_session(authorization)
+    user_id = user["user_id"] if user else None
+
+    try:
+        result = run_full_prediction(case_text, user_id)
+    except FileNotFoundError:
+        logger.exception("Model files missing")
+        raise HTTPException(
+            status_code=503,
+            detail="Prediction models are not available on the server."
+        )
+    except Exception:
+        # Full traceback goes to the server log, not to the client.
+        logger.exception("Prediction failed")
+        raise HTTPException(
+            status_code=500,
+            detail="Prediction failed due to an internal error."
+        )
+
+    return build_response(result, start_time)
+
+
+def extract_pdf_text(pdf_bytes: bytes) -> str:
+    """Extract text from a PDF, stopping at MAX_PDF_PAGES / MAX_CASE_CHARS."""
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    try:
+        if doc.page_count > MAX_PDF_PAGES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"PDF has {doc.page_count} pages; "
+                       f"the limit is {MAX_PDF_PAGES}."
+            )
+        parts, length = [], 0
+        for page in doc:
+            page_text = page.get_text()
+            parts.append(page_text)
+            length += len(page_text)
+            if length >= MAX_CASE_CHARS:
+                break
+        return "".join(parts)[:MAX_CASE_CHARS]
+    finally:
+        doc.close()
+
+
+# ── Prediction Endpoints ───────────────────────────────────────────────────────
+
+@app.post("/predict", response_model=PredictResponse)
+def predict(
+        request      : PredictRequest,
+        authorization: Optional[str] = Header(None)):
+    start_time = time.perf_counter()
+    return predict_and_respond(
+        request.case_description, authorization, start_time)
 
 
 @app.post("/predict-pdf", response_model=PredictResponse)
@@ -352,86 +404,44 @@ async def predict_pdf(
         authorization: Optional[str] = Header(None)):
     start_time = time.perf_counter()
 
-    if not file.filename.lower().endswith(".pdf"):
+    if not (file.filename or "").lower().endswith(".pdf"):
         raise HTTPException(status_code=400,
                             detail="Only PDF files supported.")
 
-    try:
-        pdf_bytes = await file.read()
-        doc  = fitz.open(stream=pdf_bytes, filetype="pdf")
-        text = ""
-        for page in doc:
-            text += page.get_text()
-        doc.close()
-    except Exception as e:
-        raise HTTPException(status_code=400,
-                            detail=f"Could not read PDF: {e}")
+    # Read at most MAX_PDF_BYTES + 1 so oversized uploads are rejected
+    # without loading the whole thing into memory.
+    pdf_bytes = await file.read(MAX_PDF_BYTES + 1)
+    if len(pdf_bytes) > MAX_PDF_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"PDF is larger than "
+                   f"{MAX_PDF_BYTES // (1024 * 1024)} MB."
+        )
 
-    if not text or len(text.strip()) < 50:
+    try:
+        text = await run_in_threadpool(extract_pdf_text, pdf_bytes)
+    except HTTPException:
+        raise
+    except Exception:
+        logger.exception("Could not read PDF")
+        raise HTTPException(status_code=400,
+                            detail="Could not read PDF.")
+
+    if len(text.strip()) < 50:
         raise HTTPException(
             status_code=400,
             detail="Could not extract text from PDF."
         )
 
-    user    = get_user_from_session(authorization)
-    user_id = user["user_id"] if user else None
-
-    try:
-        result = run_full_prediction(text, user_id)
-    except Exception as e:
-        import traceback
-        traceback.print_exc()
-        raise HTTPException(
-            status_code=500,
-            detail=f"Prediction failed: {str(e)}"
-        )
-
-    elapsed_ms = round(
-        (time.perf_counter() - start_time) * 1000, 2)
-
-    emotion = result["emotion"]
-    session = result["session_analysis"]
-
-    return PredictResponse(
-        prediction         = result["prediction"],
-        confidence         = result["confidence"],
-        win_probability    = result["win_probability"],
-        lose_probability   = result["lose_probability"],
-        explanation        = result["explanation"],
-        similar_cases      = result["similar_cases"],
-        source             = result["source"],
-        processing_time_ms = elapsed_ms,
-        summary            = result["summary"],
-        summary_stats      = SummaryStats(
-            original_words = result["summary_stats"]["original_words"],
-            summary_words  = result["summary_stats"]["summary_words"],
-            compression    = result["summary_stats"]["compression"],
-            model_used     = result["summary_stats"].get(
-                "model_used", "BERT")
-        ),
-        emotion = EmotionResult(
-            emotion           = emotion["emotion"],
-            emotion_score     = emotion["emotion_score"],
-            is_distressed     = emotion["is_distressed"],
-            stress_keywords   = emotion["stress_keywords"],
-            emotional_response= emotion["emotional_response"]
-        ),
-        session_analysis = SessionAnalysis(
-            show_warning        = session["show_warning"],
-            warning_type        = session.get("warning_type"),
-            warning_message     = session.get("warning_message"),
-            show_attorney_banner= session["show_attorney_banner"],
-            attorney_message    = session.get("attorney_message"),
-            agentic_insight     = session.get("agentic_insight"),
-            session_stats       = session.get("session_stats", {})
-        )
-    )
+    # Model inference is blocking — keep it off the event loop.
+    return await run_in_threadpool(
+        predict_and_respond, text, authorization, start_time)
 
 
 # ── History & Analysis Endpoints ───────────────────────────────────────────────
 
 @app.get("/history")
-async def get_history(
+def get_history(
         authorization: Optional[str] = Header(None)):
     user = get_user_from_session(authorization)
     if not user:
@@ -443,7 +453,7 @@ async def get_history(
 
 
 @app.get("/analysis")
-async def get_analysis(
+def get_analysis(
         authorization: Optional[str] = Header(None)):
     user = get_user_from_session(authorization)
     if not user:
@@ -455,25 +465,33 @@ async def get_analysis(
 
 
 @app.get("/stats")
-async def stats():
+def stats():
     try:
-        from rag_pipeline import get_rag
+        from rag_pipeline import get_rag, ENGLISH_MODEL, BENGALI_MODEL
         doc_count = get_rag().collection.count()
+        embedding = {"english": ENGLISH_MODEL, "bengali": BENGALI_MODEL}
     except Exception:
         doc_count = -1
+        embedding = None
+    try:
+        from classifier import get_classifier
+        classifier = get_classifier().model_type
+    except Exception:
+        classifier = None
     return {
         "vector_db_documents": doc_count,
-        "embedding_model"    : "all-MiniLM-L6-v2",
-        "classifier"         : "Legal-BERT + LR",
+        "embedding_models"   : embedding,
+        "classifier"         : classifier,
         "summarizer"         : "BERT Extractive",
         "emotion_detector"   : "distilroberta-base",
     }
 
 
 if __name__ == "__main__":
+    # Auto-reload is for development only: set RAGTAX_DEV=1 to enable it.
     uvicorn.run(
         "main:app",
-        host  = "0.0.0.0",
-        port  = 8000,
-        reload= True
+        host  = os.getenv("HOST", "127.0.0.1"),
+        port  = int(os.getenv("PORT", "8000")),
+        reload= os.getenv("RAGTAX_DEV") == "1"
     )

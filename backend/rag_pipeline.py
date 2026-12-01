@@ -2,11 +2,13 @@
 rag_pipeline.py
 ---------------
 Builds and queries the RAG pipeline using dual embeddings:
-  - all-MiniLM-L6-v2    : for English text chunks
-  - BanglishBERT         : for Bengali/mixed text chunks
+  - all-MiniLM-L6-v2              : for English text chunks (384-d, zero-padded to 768)
+  - sagorsarker/bangla-bert-base  : for Bengali text chunks (768-d, mean-pooled)
 
-This ensures both English legal terminology and Bengali
-words are properly captured in the vector database.
+The two models produce unrelated vector spaces, so a query is only ever
+compared against chunks of its own language (Chroma `where` filter on the
+"language" metadata field). Comparing across the two spaces gives
+meaningless similarity scores.
 """
 
 import os
@@ -28,20 +30,23 @@ COLLECTION_NAME   = "legal_cases"
 # English embedding model
 ENGLISH_MODEL     = "all-MiniLM-L6-v2"
 
-# Bengali/mixed embedding model
+# Bengali embedding model (Bangla-BERT base, not BanglishBERT)
 BENGALI_MODEL     = "sagorsarker/bangla-bert-base"
 
-CHUNK_SIZE        = 512
-CHUNK_OVERLAP     = 64
+CHUNK_SIZE        = 512   # characters
+CHUNK_OVERLAP     = 64    # characters
 BATCH_SIZE        = 16
-MAX_LENGTH        = 128
+MAX_LENGTH        = 512   # tokens; 128 cut most Bengali chunks short
+EMBEDDING_DIM     = 768
+INGEST_BATCH      = 64    # chunks embedded + inserted per batch
+QUERY_OVERFETCH   = 4     # fetch top_k * this many chunks, then dedupe by case
 # ───────────────────────────────────────────────────────────────────────────────
 
 
 class RAGPipeline:
     """
     Dual-embedding RAG pipeline.
-    Uses MiniLM for English and BanglishBERT for Bengali text.
+    Uses MiniLM for English and Bangla-BERT for Bengali text.
     """
 
     def __init__(self):
@@ -50,7 +55,7 @@ class RAGPipeline:
         self.english_embedder = SentenceTransformer(ENGLISH_MODEL)
 
         # ── Load BanglishBERT ──────────────────────────────────────────────────
-        print(f"[RAG] Loading BanglishBERT: {BENGALI_MODEL} ...")
+        print(f"[RAG] Loading Bangla-BERT: {BENGALI_MODEL} ...")
         self.bengali_tokenizer = AutoTokenizer.from_pretrained(
             BENGALI_MODEL, use_fast=True)
         self.bengali_model     = AutoModel.from_pretrained(
@@ -68,6 +73,7 @@ class RAGPipeline:
             name     = COLLECTION_NAME,
             metadata = {"hnsw:space": "cosine"}
         )
+        self._lang_counts: Dict[str, int] = {}
         print(f"[RAG] Collection ready. "
               f"Documents stored: {self.collection.count()}")
 
@@ -96,7 +102,7 @@ class RAGPipeline:
 
     def get_bengali_embedding(self,
                               texts: List[str]) -> np.ndarray:
-        """Get embeddings using BanglishBERT for Bengali text."""
+        """Get embeddings using Bangla-BERT (mean-pooled) for Bengali text."""
         all_embeddings = []
 
         for i in range(0, len(texts), BATCH_SIZE):
@@ -136,107 +142,103 @@ class RAGPipeline:
         gc.collect()
         return np.vstack(all_embeddings)
 
+    def _pad_english(self, embs: np.ndarray) -> np.ndarray:
+        """Zero-pad MiniLM 384-d vectors to 768-d so both fit one collection.
+        Zero-padding leaves cosine similarity between two MiniLM vectors unchanged."""
+        if embs.shape[1] < EMBEDDING_DIM:
+            embs = np.pad(embs, ((0, 0), (0, EMBEDDING_DIM - embs.shape[1])),
+                          mode="constant")
+        return embs
+
+    def embed(self, texts: List[str], lang: str) -> np.ndarray:
+        """Embed a list of texts that are all in `lang`."""
+        if lang == "bengali":
+            return self.get_bengali_embedding(texts)
+        return self._pad_english(self.get_english_embedding(texts))
+
     def get_embedding(self, text: str) -> np.ndarray:
         """
         Get embedding for a single text.
         Automatically selects model based on language.
         """
-        lang = self.detect_language(text)
-        if lang == "bengali":
-            emb = self.get_bengali_embedding([text])
-        else:
-            emb = self.get_english_embedding([text])
-        return emb[0]
-
-    def get_embedding_for_batch(
-            self,
-            texts: List[str]) -> np.ndarray:
-        """
-        Get embeddings for a batch of texts.
-        Uses appropriate model per text based on language.
-        """
-        # Separate by language
-        english_indices = []
-        bengali_indices = []
-        english_texts   = []
-        bengali_texts   = []
-
-        for i, text in enumerate(texts):
-            lang = self.detect_language(text)
-            if lang == "bengali":
-                bengali_indices.append(i)
-                bengali_texts.append(text)
-            else:
-                english_indices.append(i)
-                english_texts.append(text)
-
-        # Initialize result array
-        embedding_dim = 768  # Both models output 768 dims
-        results       = np.zeros((len(texts), embedding_dim))
-
-        # Get English embeddings
-        if english_texts:
-            eng_embs = self.get_english_embedding(english_texts)
-            # MiniLM outputs 384 dims — pad to 768
-            if eng_embs.shape[1] == 384:
-                eng_embs = np.pad(
-                    eng_embs,
-                    ((0, 0), (0, 384)),
-                    mode="constant"
-                )
-            for idx, emb in zip(english_indices, eng_embs):
-                results[idx] = emb
-
-        # Get Bengali embeddings
-        if bengali_texts:
-            ben_embs = self.get_bengali_embedding(bengali_texts)
-            for idx, emb in zip(bengali_indices, ben_embs):
-                results[idx] = emb
-
-        return results
+        return self.embed([text], self.detect_language(text))[0]
 
     # ── Chunking ───────────────────────────────────────────────────────────────
 
     def chunk_text(self, text: str) -> List[str]:
-        """Split text into overlapping chunks."""
+        """Split text into overlapping chunks of ~CHUNK_SIZE characters,
+        breaking on whitespace so words are not cut in half."""
         chunks = []
         start  = 0
-        while start < len(text):
-            end = start + CHUNK_SIZE
-            chunks.append(text[start:end])
-            start += CHUNK_SIZE - CHUNK_OVERLAP
-        return [c for c in chunks if len(c.strip()) > 20]
+        n      = len(text)
+        while start < n:
+            end = min(start + CHUNK_SIZE, n)
+            if end < n:
+                cut = text.rfind(" ", start + CHUNK_SIZE // 2, end)
+                if cut != -1:
+                    end = cut
+            chunks.append(text[start:end].strip())
+            if end >= n:
+                break
+            nxt = max(end - CHUNK_OVERLAP, start + 1)
+            # move the start forward to a word boundary
+            space = text.find(" ", nxt, end)
+            start = space + 1 if space != -1 else nxt
+        return [c for c in chunks if len(c) > 20]
 
     # ── Ingestion ──────────────────────────────────────────────────────────────
+
+    def _flush(self, pending: List[Dict]) -> None:
+        """Embed (batched per language) and insert pending chunks."""
+        if not pending:
+            return
+        embeddings: List = [None] * len(pending)
+        for lang in ("english", "bengali"):
+            idx = [i for i, p in enumerate(pending) if p["meta"]["language"] == lang]
+            if not idx:
+                continue
+            embs = self.embed([pending[i]["doc"] for i in idx], lang)
+            for i, emb in zip(idx, embs):
+                embeddings[i] = emb.tolist()
+        self.collection.add(
+            documents  = [p["doc"]  for p in pending],
+            embeddings = embeddings,
+            metadatas  = [p["meta"] for p in pending],
+            ids        = [p["id"]   for p in pending],
+        )
+        pending.clear()
+        self._lang_counts.clear()
+
+    def _count_language(self, lang: str) -> int:
+        """Number of stored chunks in `lang` (cached; reset on ingest)."""
+        if lang not in self._lang_counts:
+            self._lang_counts[lang] = len(self.collection.get(
+                where={"language": lang}, include=[])["ids"])
+        return self._lang_counts[lang]
 
     def ingest_dataframe(self, df: pd.DataFrame) -> None:
         """
         Ingest all cases using dual embedding.
         English chunks → MiniLM
-        Bengali chunks → BanglishBERT
+        Bengali chunks → Bangla-BERT
         """
         print(f"[RAG] Ingesting {len(df)} cases "
               f"with dual embedding ...")
         print(f"[RAG] English text → MiniLM")
-        print(f"[RAG] Bengali text → BanglishBERT")
+        print(f"[RAG] Bengali text → Bangla-BERT")
 
         existing_ids = set(
             self.collection.get(include=[])["ids"])
 
-        docs       = []
-        embeddings = []
-        metadatas  = []
-        ids        = []
-        batch_size = 50
-
+        pending: List[Dict] = []
         english_count = 0
         bengali_count = 0
 
-        for _, row in df.iterrows():
+        for row_idx, row in df.iterrows():
             text    = str(row.get(
                 "case_description_clean",
                 row.get("case_description", "")))
-            case_id = str(row.get("case_id", f"case_{_}"))
+            case_id = str(row.get("case_id", f"case_{row_idx}"))
 
             if "label" in row and str(row["label"]) not in ("", "nan"):
                 label = int(row["label"])
@@ -249,67 +251,39 @@ class RAGPipeline:
                 label = -1
 
             outcome_str = str(row.get("outcome", "unknown"))
-            chunks      = self.chunk_text(text)
 
-            for i, chunk in enumerate(chunks):
+            for i, chunk in enumerate(self.chunk_text(text)):
                 doc_id = f"{case_id}_chunk_{i}"
                 if doc_id in existing_ids:
                     continue
 
-                # Detect language and get embedding
                 lang = self.detect_language(chunk)
                 if lang == "bengali":
-                    emb = self.get_bengali_embedding([chunk])[0]
                     bengali_count += 1
                 else:
-                    emb = self.get_english_embedding([chunk])[0]
                     english_count += 1
 
-                    # Pad MiniLM 384 → 768
-                    if len(emb) == 384:
-                        emb = np.pad(
-                            emb, (0, 384), mode="constant")
-
-                docs.append(chunk)
-                embeddings.append(emb.tolist())
-                metadatas.append({
-                    "case_id"    : case_id,
-                    "label"      : label,
-                    "outcome"    : outcome_str,
-                    "chunk_idx"  : i,
-                    "language"   : lang,
-                    "case_type"  : str(row.get(
-                        "case_type",  "unknown")),
-                    "court_level": str(row.get(
-                        "court_level", "unknown")),
+                pending.append({
+                    "id"  : doc_id,
+                    "doc" : chunk,
+                    "meta": {
+                        "case_id"    : case_id,
+                        "label"      : label,
+                        "outcome"    : outcome_str,
+                        "chunk_idx"  : i,
+                        "language"   : lang,
+                        "case_type"  : str(row.get("case_type",   "unknown")),
+                        "court_level": str(row.get("court_level", "unknown")),
+                    },
                 })
-                ids.append(doc_id)
+                if len(pending) >= INGEST_BATCH:
+                    self._flush(pending)
 
-                # Batch insert
-                if len(docs) >= batch_size:
-                    self.collection.add(
-                        documents  = docs,
-                        embeddings = embeddings,
-                        metadatas  = metadatas,
-                        ids        = ids
-                    )
-                    docs       = []
-                    embeddings = []
-                    metadatas  = []
-                    ids        = []
-
-        # Insert remaining
-        if docs:
-            self.collection.add(
-                documents  = docs,
-                embeddings = embeddings,
-                metadatas  = metadatas,
-                ids        = ids
-            )
+        self._flush(pending)
 
         print(f"\n[RAG] Ingestion complete!")
-        print(f"[RAG] English chunks (MiniLM)     : {english_count}")
-        print(f"[RAG] Bengali chunks (BanglishBERT): {bengali_count}")
+        print(f"[RAG] English chunks (MiniLM)      : {english_count}")
+        print(f"[RAG] Bengali chunks (Bangla-BERT) : {bengali_count}")
         print(f"[RAG] Total docs in DB             : "
               f"{self.collection.count()}")
 
@@ -318,55 +292,57 @@ class RAGPipeline:
     def query(self, query_text: str,
               top_k: int = 5) -> List[Dict]:
         """
-        Retrieve similar cases using dual embedding.
-        Detects language of query and uses appropriate model.
+        Retrieve the top_k most similar *cases* (not chunks).
+
+        The query is embedded with the model for its language and compared
+        only against chunks of that same language. Several chunks of one case
+        can match, so we over-fetch and keep the best chunk per case.
         """
         if self.collection.count() == 0:
             print("[RAG] Warning: Vector store is empty.")
             return []
 
-        # Detect query language
         lang = self.detect_language(query_text)
         print(f"[RAG] Query language: {lang}")
+        query_emb = self.embed([query_text], lang)[0]
 
-        # Get query embedding
-        if lang == "bengali":
-            print("[RAG] Using BanglishBERT for query ...")
-            query_emb = self.get_bengali_embedding(
-                [query_text])[0]
-        else:
-            print("[RAG] Using MiniLM for query ...")
-            query_emb = self.get_english_embedding(
-                [query_text])[0]
-            # Pad to 768 if needed
-            if len(query_emb) == 384:
-                query_emb = np.pad(
-                    query_emb, (0, 384), mode="constant")
+        n_same_lang = self._count_language(lang)
+        if n_same_lang == 0:
+            print(f"[RAG] Warning: no {lang} chunks in the vector store.")
+            return []
 
-        # Query ChromaDB
         results = self.collection.query(
             query_embeddings = [query_emb.tolist()],
-            n_results        = top_k,
-            include          = ["documents", "metadatas",
-                                "distances"]
+            n_results        = min(top_k * QUERY_OVERFETCH, n_same_lang),
+            where            = {"language": lang},
+            include          = ["documents", "metadatas", "distances"]
         )
 
         retrieved = []
+        seen_cases = set()
+        # Chroma returns results sorted by distance, so the first chunk
+        # seen for a case is its best match.
         for doc, meta, dist in zip(
             results["documents"][0],
             results["metadatas"][0],
             results["distances"][0]
         ):
+            case_id = meta.get("case_id", "unknown")
+            if case_id in seen_cases:
+                continue
+            seen_cases.add(case_id)
             retrieved.append({
                 "text"       : doc,
                 "outcome"    : meta.get("outcome",     "unknown"),
-                "case_id"    : meta.get("case_id",     "unknown"),
+                "case_id"    : case_id,
                 "case_type"  : meta.get("case_type",   "unknown"),
                 "court_level": meta.get("court_level", "unknown"),
-                "language"   : meta.get("language",    "english"),
+                "language"   : meta.get("language",    lang),
                 "distance"   : round(float(dist), 4),
                 "similarity" : round(1 - float(dist),  4)
             })
+            if len(retrieved) >= top_k:
+                break
 
         return retrieved
 
